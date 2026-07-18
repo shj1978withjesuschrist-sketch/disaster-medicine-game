@@ -299,6 +299,36 @@ const STORY_ACTS = [
   }
 ];
 
+
+// ---- DATA RECOVERY: upload past localStorage session history to data server ----
+(function() {
+  function runRecovery() {
+    try {
+      const sessions = JSON.parse(localStorage.getItem('disaster_med_sessions') || '[]');
+      if (!sessions.length) return;
+      const done = parseInt(localStorage.getItem('surge_recover_uploaded_v1') || '0', 10);
+      if (sessions.length <= done) return;
+      let deviceId = localStorage.getItem('surge_device_id') || '';
+      if (!deviceId) {
+        deviceId = 'dev-' + Math.random().toString(36).slice(2, 12) + '-' + Date.now().toString(36);
+        localStorage.setItem('surge_device_id', deviceId);
+      }
+      fetch(TRACKING_API + '/api/recover', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ game: 'kr', device_id: deviceId, sessions: sessions })
+      }).then(function(r) { return r.json(); }).then(function(res) {
+        if (res && res.status === 'ok') {
+          localStorage.setItem('surge_recover_uploaded_v1', String(sessions.length));
+          console.log('[Recovery] uploaded ' + res.imported + ' past sessions');
+        }
+      }).catch(function() {});
+    } catch(e) {}
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', runRecovery);
+  else setTimeout(runRecovery, 2000);
+})();
+
 // ---- LOCAL DATA STORE (in-memory primary, localStorage fallback) ----
 const LocalStore = {
   _key: 'disaster_med_sessions',
@@ -377,7 +407,7 @@ const TRACKING_API = (() => {
   const loc = window.location.href;
   const proxyMatch = loc.match(/^(https?:\/\/[^/]+\/sites\/proxy\/[^/]+)/);
   if (proxyMatch) return proxyMatch[1] + '/port/8000';
-  if (loc.includes('github.io')) return 'https://disaster-med-backend.onrender.com';
+  if (loc.includes('github.io')) return 'https://surge-data.pplx.app/port/8000';
   return 'http://localhost:8000';
 })();
 
@@ -404,7 +434,7 @@ const Tracker = {
       const res = await fetch(`${TRACKING_API}/api/session/start`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ nickname, device_info: deviceInfo })
+        body: JSON.stringify({ nickname, device_info: deviceInfo + '|KR' })
       });
       if (res.ok) {
         const data = await res.json();
