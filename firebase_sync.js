@@ -17,6 +17,13 @@
 
   let db = null;
   let firebaseReady = false;
+  let lastError = null;
+  function failed(error) {
+    lastError = error;
+    firebaseReady = false;
+    console.warn('Firebase sync unavailable:', error && error.code);
+    if (window.GameData) GameData.warning(_version === 'kr' ? 'Firebase 연결 또는 권한 오류입니다. 기록은 이 브라우저에 계속 저장됩니다. 관리자에서 서버 기록을 확인해 주세요.' : 'Firebase connection or permission error. Records continue to be saved in this browser. Check server records in Admin.');
+  }
   let _version = 'en'; // 'en' or 'kr'
 
   // ---- Initialize Firebase ----
@@ -39,6 +46,7 @@
       }
     },
 
+    getLastError() { return lastError; },
     isReady() { return firebaseReady && db !== null; },
 
     // ---- Push student session data in real-time ----
@@ -59,8 +67,8 @@
           device: sessionData.device || 'unknown',
           updated_at: firebase.database.ServerValue.TIMESTAMP,
           started_at: sessionData.started_at || new Date().toISOString()
-        });
-      } catch(e) { console.warn('Firebase push failed:', e); }
+        }).catch(failed);
+      } catch(e) { failed(e); }
     },
 
     // ---- Push mode result in real-time ----
@@ -75,8 +83,8 @@
           total: modeResult.total || 0,
           time_sec: modeResult.time_sec || 0,
           at: new Date().toISOString()
-        });
-      } catch(e) { console.warn('Firebase mode result push failed:', e); }
+        }).catch(failed);
+      } catch(e) { failed(e); }
     },
 
     // ---- Push answer in real-time ----
@@ -90,8 +98,8 @@
           correct: answer.correct,
           time_sec: answer.time_sec || 0,
           at: new Date().toISOString()
-        });
-      } catch(e) {}
+        }).catch(failed);
+      } catch(e) { failed(e); }
     },
 
     // ---- Team management ----
@@ -119,7 +127,7 @@
       db.ref(`live/${_version}/students`).on('value', snap => {
         const data = snap.val() || {};
         callback(data);
-      });
+      }, error => { failed(error); callback({}); });
     },
 
     // ---- Listen to all mode results ----
@@ -127,7 +135,7 @@
       if (!firebaseReady || !db) return;
       db.ref(`live/${_version}/mode_results`).on('value', snap => {
         callback(snap.val() || {});
-      });
+      }, error => { failed(error); callback({}); });
     },
 
     // ---- Listen to live config (teams) ----

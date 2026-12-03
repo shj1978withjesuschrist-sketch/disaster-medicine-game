@@ -2,7 +2,7 @@
    Phase C — Service Worker for offline PWA
    Strategy: cache-first for static assets, network-first for API
    ===================================================================== */
-const VERSION = 'dmsurvival-v2026.05.05-1';
+const VERSION = 'dmsurvival-kr-v2026.12.03-data';
 const STATIC_CACHE = 'static-' + VERSION;
 const RUNTIME_CACHE = 'runtime-' + VERSION;
 
@@ -20,7 +20,8 @@ const STATIC_ASSETS = [
   './firebase_sync.js',
   './assessment.js',
   './a11y.js',
-  './app.js',
+  './app.js?v=20261203',
+  './data_reliability.js?v=20261203',
   './manifest.json',
   './icons/icon-192.png',
   './icons/icon-512.png'
@@ -38,7 +39,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.filter((k) => k !== STATIC_CACHE && k !== RUNTIME_CACHE)
+        keys.filter((k) => (k.startsWith('static-dmsurvival-v') || k.startsWith('runtime-dmsurvival-v') || k.includes('dmsurvival-kr-')) && k !== STATIC_CACHE && k !== RUNTIME_CACHE)
             .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
@@ -51,17 +52,23 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // Firebase / API: network-first
-  if (
-    /firebaseio|googleapis|firebasedatabase|firebaseinstallations|render\.com|\/api\//.test(url.href)
-  ) {
-    event.respondWith(
-      fetch(req).then((res) => {
-        const copy = res.clone();
-        caches.open(RUNTIME_CACHE).then((cache) => cache.put(req, copy));
-        return res;
-      }).catch(() => caches.match(req))
-    );
+  // Authentication, private analytics and live data must never use a cached response.
+  if (/firebaseio|googleapis|firebasedatabase|firebaseinstallations|render\.com|\/api\//.test(url.href)) {
+    event.respondWith(fetch(req));
+    return;
+  }
+  // Refresh HTML and code online; keep an offline fallback for this game's scope only.
+  if (url.origin === self.location.origin && url.pathname.startsWith(new URL(self.registration.scope).pathname) &&
+      (req.mode === 'navigate' || /\.(?:js|html)$/.test(url.pathname))) {
+    event.respondWith(fetch(req).then(res => {
+      if (res.ok) { const copy = res.clone(); event.waitUntil(caches.open(RUNTIME_CACHE).then(cache => cache.put(req, copy))); }
+      return res;
+    }).catch(async () => {
+      const cached = await caches.match(req);
+      if (cached) return cached;
+      if (req.mode === 'navigate') { const fallback = await caches.match('./index.html'); if (fallback) return fallback; }
+      return new Response('Offline', {status:503});
+    }));
     return;
   }
 

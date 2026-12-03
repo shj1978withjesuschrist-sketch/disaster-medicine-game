@@ -300,105 +300,10 @@ const STORY_ACTS = [
 ];
 
 
-// ---- DATA RECOVERY: upload past localStorage session history to data server ----
-(function() {
-  function runRecovery() {
-    try {
-      const sessions = JSON.parse(localStorage.getItem('disaster_med_sessions') || '[]');
-      if (!sessions.length) return;
-      const done = parseInt(localStorage.getItem('surge_recover_uploaded_v1') || '0', 10);
-      if (sessions.length <= done) return;
-      let deviceId = localStorage.getItem('surge_device_id') || '';
-      if (!deviceId) {
-        deviceId = 'dev-' + Math.random().toString(36).slice(2, 12) + '-' + Date.now().toString(36);
-        localStorage.setItem('surge_device_id', deviceId);
-      }
-      fetch(TRACKING_API + '/api/recover', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ game: 'kr', device_id: deviceId, sessions: sessions })
-      }).then(function(r) { return r.json(); }).then(function(res) {
-        if (res && res.status === 'ok') {
-          localStorage.setItem('surge_recover_uploaded_v1', String(sessions.length));
-          console.log('[Recovery] uploaded ' + res.imported + ' past sessions');
-        }
-      }).catch(function() {});
-    } catch(e) {}
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', runRecovery);
-  else setTimeout(runRecovery, 2000);
-})();
+// Legacy browser records are preserved and recovered explicitly in Admin.
 
 // ---- LOCAL DATA STORE (in-memory primary, localStorage fallback) ----
-const LocalStore = {
-  _key: 'disaster_med_sessions',
-  _sessions: null, // in-memory primary store
-  _currentSession: null, // in-memory current session
-
-  _init() {
-    if (this._sessions !== null) return;
-    // 1) Try loading from localStorage first
-    let stored = [];
-    try { stored = JSON.parse(localStorage.getItem(this._key) || '[]'); } catch(e) {}
-    // 2) Merge with seed data from global variable
-    const seed = window.__SEED_SESSIONS || [];
-    if (stored.length > 0) {
-      this._sessions = stored;
-    } else if (seed.length > 0) {
-      this._sessions = seed.slice(); // copy
-    } else {
-      this._sessions = [];
-    }
-    console.log('LocalStore initialized: ' + this._sessions.length + ' sessions');
-  },
-
-  getSessions() {
-    this._init();
-    return this._sessions;
-  },
-
-  saveSession(session) {
-    this._init();
-    this._sessions.push(session);
-    // Keep last 500 sessions
-    if (this._sessions.length > 500) this._sessions.splice(0, this._sessions.length - 500);
-    // Best-effort localStorage backup
-    try { localStorage.setItem(this._key, JSON.stringify(this._sessions)); } catch(e) {}
-  },
-
-  getCurrentSession() {
-    return this._currentSession;
-  },
-
-  updateCurrentSession(data) {
-    if (!this._currentSession) {
-      this._currentSession = {
-        nickname: '', started_at: new Date().toISOString(),
-        modes: [], answers: [], device: 'unknown'
-      };
-    }
-    Object.assign(this._currentSession, data);
-  },
-
-  addAnswer(answer) {
-    if (!this._currentSession) return;
-    if (!this._currentSession.answers) this._currentSession.answers = [];
-    this._currentSession.answers.push(answer);
-  },
-
-  addModeResult(result) {
-    if (!this._currentSession) return;
-    if (!this._currentSession.modes) this._currentSession.modes = [];
-    this._currentSession.modes.push(result);
-  },
-
-  finishSession(summary) {
-    if (!this._currentSession) return;
-    Object.assign(this._currentSession, summary, { ended_at: new Date().toISOString() });
-    this.saveSession(this._currentSession);
-    this._currentSession = null;
-  }
-};
+const LocalStore = GameData.createStore('kr');
 
 // ---- DATA TRACKING API ----
 const TRACKING_API = (() => {
@@ -422,49 +327,58 @@ const Tracker = {
   enabled: true,
 
   async startSession(nickname) {
-    if (!this.enabled) return;
+    this.sessionId = null;
+    this.enabled = true;
+    LocalStore._currentSession = null;
     const deviceInfo = /Mobi|Android/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
     LocalStore.updateCurrentSession({ nickname, started_at: new Date().toISOString(), device: deviceInfo, modes: [], answers: [] });
-    // Firebase real-time sync
+    const local = LocalStore.getCurrentSession();
+    this.firebaseSessionId = local.local_id;
     if (window.FirebaseSync && FirebaseSync.isReady()) {
-      const sid = this.sessionId || ('LOCAL-' + Date.now());
-      FirebaseSync.pushSessionUpdate({ sessionId: sid, nickname, team: window.G ? G.team : '', total_score: 0, max_level: 1, max_streak: 0, modes_completed: [], current_mode: null, device: deviceInfo, started_at: new Date().toISOString() });
+      FirebaseSync.pushSessionUpdate({ sessionId: this.firebaseSessionId, nickname, team: G.team || '', total_score: 0, max_level: 1, max_streak: 0, modes_completed: [], device: deviceInfo, started_at: local.started_at });
     }
-    try {
-      const res = await fetch(`${TRACKING_API}/api/session/start`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ nickname, device_info: deviceInfo + '|KR' })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        this.sessionId = data.session_id;
-      }
-    } catch(e) { this.enabled = false; }
+    this._startPromise = GameData.request(`${TRACKING_API}/api/session/start`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ nickname, device_info: deviceInfo + '|KR' })
+    }).then(data => {
+      if (!data.session_id) throw new Error('Missing session ID');
+      local.session_id = data.session_id;
+      if (LocalStore.getCurrentSession() === local) this.sessionId = data.session_id;
+      LocalStore.saveSession(local);
+      return data.session_id;
+    }).catch(() => {
+      local.sync_pending = true;
+      LocalStore.saveSession(local);
+      GameData.warning('서버 전송이 완료되지 않았습니다. 기록은 이 브라우저에 보존됩니다. 관리자에서 복구 상태를 확인해 주세요.');
+    });
+    await this._startPromise;
+  },
+
+  async _post(path, body, local) {
+    try { return await GameData.request(TRACKING_API + path, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) }); }
+    catch (_) { if (local) { local.sync_pending = true; LocalStore.saveSession(local); } GameData.warning('서버 전송이 완료되지 않았습니다. 기록은 이 브라우저에 보존됩니다. 관리자에서 복구 상태를 확인해 주세요.'); }
   },
 
   async endSession(totalScore, maxLevel, maxStreak, modesCompleted) {
+    const local = LocalStore.getCurrentSession(), pendingStart = this._startPromise;
+    const mode = this.currentMode, modeTotal = this.modeTotal, modeCorrect = this.modeCorrect;
     LocalStore.finishSession({ total_score: totalScore, max_level: maxLevel, max_streak: maxStreak, modes_completed: [...modesCompleted] });
     if (window.FirebaseSync && FirebaseSync.isReady()) {
-      FirebaseSync.pushSessionUpdate({ sessionId: this.sessionId, nickname: G.nickname, team: G.team || '', total_score: totalScore, max_level: maxLevel, max_streak: maxStreak, modes_completed: [...modesCompleted], device: /Mobi|Android/i.test(navigator.userAgent)?'mobile':'desktop', started_at: '' });
+      FirebaseSync.pushSessionUpdate({ sessionId: this.firebaseSessionId, nickname: G.nickname, team: G.team || '', total_score: totalScore, max_level: maxLevel, max_streak: maxStreak, modes_completed: [...modesCompleted], device: /Mobi|Android/i.test(navigator.userAgent)?'mobile':'desktop', started_at: LocalStore.getCurrentSession()?.started_at || '' });
     }
-    if (!this.enabled || !this.sessionId) return;
-    try {
-      await fetch(`${TRACKING_API}/api/session/end`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          session_id: this.sessionId,
+    const serverId = await pendingStart;
+    if (serverId) await this._post('/api/session/end', {
+          session_id: serverId,
           total_score: totalScore,
           max_level: maxLevel,
           max_streak: maxStreak,
           modes_completed: [...modesCompleted]
-        })
-      });
-    } catch(e) {}
+        }, local);
   },
 
   startMode(mode) {
+    if (!LocalStore.getCurrentSession() && G.nickname) this.startSession(G.nickname);
+    if (LocalStore.getCurrentSession()) LocalStore.updateCurrentSession({ended_at:null});
     this.currentMode = mode;
     this.modeStartTime = Date.now();
     this.modeCorrect = 0;
@@ -477,53 +391,45 @@ const Tracker = {
   },
 
   async recordAnswer(questionId, selectedAnswer, isCorrect) {
+    const local = LocalStore.getCurrentSession(), pendingStart = this._startPromise;
+    const mode = this.currentMode, modeTotal = this.modeTotal, modeCorrect = this.modeCorrect;
     const timeTaken = Math.round((Date.now() - this.questionStartTime) / 1000);
     this.modeTotal++;
     if (isCorrect) this.modeCorrect++;
     LocalStore.addAnswer({ mode: this.currentMode, question_id: String(questionId), selected: String(selectedAnswer), correct: isCorrect, time_sec: timeTaken, at: new Date().toISOString() });
     if (window.FirebaseSync && FirebaseSync.isReady()) {
-      FirebaseSync.pushAnswer(this.sessionId, { mode: this.currentMode, question_id: String(questionId), selected: String(selectedAnswer), correct: isCorrect, time_sec: timeTaken });
-      FirebaseSync.pushSessionUpdate({ sessionId: this.sessionId, nickname: G.nickname, team: G.team||'', total_score: G.score, max_level: G.level, max_streak: G.maxStreak, modes_completed: [...G.modesCompleted], current_mode: this.currentMode, current_progress: {correct: this.modeCorrect, total: this.modeTotal}, device: /Mobi|Android/i.test(navigator.userAgent)?'mobile':'desktop', started_at: '' });
+      FirebaseSync.pushAnswer(this.firebaseSessionId, { mode: this.currentMode, question_id: String(questionId), selected: String(selectedAnswer), correct: isCorrect, time_sec: timeTaken });
+      FirebaseSync.pushSessionUpdate({ sessionId: this.firebaseSessionId, nickname: G.nickname, team: G.team||'', total_score: G.score, max_level: G.level, max_streak: G.maxStreak, modes_completed: [...G.modesCompleted], current_mode: this.currentMode, current_progress: {correct: this.modeCorrect, total: this.modeTotal}, device: /Mobi|Android/i.test(navigator.userAgent)?'mobile':'desktop', started_at: LocalStore.getCurrentSession()?.started_at || '' });
     }
-    if (!this.enabled || !this.sessionId) return;
-    try {
-      await fetch(`${TRACKING_API}/api/question/response`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          session_id: this.sessionId,
-          mode: this.currentMode,
+    const serverId = await pendingStart;
+    if (serverId) await this._post('/api/question/response', {
+          session_id: serverId,
+          mode: mode,
           question_id: String(questionId),
           selected_answer: String(selectedAnswer),
           is_correct: isCorrect,
           time_taken_sec: timeTaken
-        })
-      });
-    } catch(e) {}
+        }, local);
   },
 
   async endMode(score) {
+    const local = LocalStore.getCurrentSession(), pendingStart = this._startPromise;
+    const mode = this.currentMode, modeTotal = this.modeTotal, modeCorrect = this.modeCorrect;
     const timeSpent = Math.round((Date.now() - this.modeStartTime) / 1000);
     this.modeScore = score;
     LocalStore.addModeResult({ mode: this.currentMode, score, correct: this.modeCorrect, total: this.modeTotal, time_sec: timeSpent, at: new Date().toISOString() });
     if (window.FirebaseSync && FirebaseSync.isReady()) {
-      FirebaseSync.pushModeResult(this.sessionId, { mode: this.currentMode, score, correct: this.modeCorrect, total: this.modeTotal, time_sec: timeSpent });
+      FirebaseSync.pushModeResult(this.firebaseSessionId, { mode: this.currentMode, score, correct: this.modeCorrect, total: this.modeTotal, time_sec: timeSpent });
     }
-    if (!this.enabled || !this.sessionId) return;
-    try {
-      await fetch(`${TRACKING_API}/api/mode/result`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          session_id: this.sessionId,
-          mode: this.currentMode,
+    const serverId = await pendingStart;
+    if (serverId) await this._post('/api/mode/result', {
+          session_id: serverId,
+          mode: mode,
           score: score,
-          total_questions: this.modeTotal,
-          correct_answers: this.modeCorrect,
+          total_questions: modeTotal,
+          correct_answers: modeCorrect,
           time_spent_sec: timeSpent
-        })
-      });
-    } catch(e) {}
+        }, local);
     // Phase B: 3개 이상 모드 완료 시 Post-test 자동 트리거
     try { maybeTriggerPostTest(); } catch(e) {}
   }
@@ -1182,7 +1088,8 @@ function renderInlineAdmin() {
 
   // State
   let adminLoggedIn = false;
-  let currentTab = 0;
+  let currentTab = 1;
+  const adminData = GameData.createAdmin(TRACKING_API, LocalStore, 'kr');
   let sortCol = null;
   let sortAsc = true;
   let searchQuery = '';
@@ -1237,29 +1144,24 @@ function renderInlineAdmin() {
     loginBtn.style.cssText = 'width:100%;padding:12px;border-radius:8px;border:none;background:#7c3aed;color:#fff;font-size:15px;font-weight:bold;cursor:pointer;';
     async function tryLogin() {
       const pw = pwInput.value;
-      if (!pw) return;
+      if (!pw || loginBtn.disabled) return;
       loginBtn.disabled = true;
       loginBtn.textContent = '인증 중...';
       try {
-        const res = await fetch(`${TRACKING_API}/api/admin/login`, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ password: pw })
-        });
-        if (!res.ok) throw new Error('auth_failed');
-        const data = await res.json();
+        const data = await GameData.login(TRACKING_API, pw);
         if (data && data.token) {
           window.__adminToken = data.token;
           window.__adminTokenExp = Date.now() + 60*60*1000; // 1h
           adminLoggedIn = true;
-          renderOverlay();
+          pwInput.value = '';
+          adminData.refresh(renderOverlay);
           return;
         }
         throw new Error('no_token');
       } catch(e) {
-        errMsg.textContent = '비밀번호가 맞지 않거나 서버 응답이 없습니다.';
+        errMsg.textContent = GameData.errorMessage(e, 'kr');
         errMsg.style.display = 'block';
-        pwInput.value = '';
+        if (e.status === 401) pwInput.value = '';
         pwInput.focus();
       } finally {
         loginBtn.disabled = false;
@@ -1276,7 +1178,7 @@ function renderInlineAdmin() {
   }
 
   function renderDashboard(container) {
-    const sessions = LocalStore.getSessions();
+    const sessions = adminData.records();
 
     container.innerHTML = '';
 
@@ -1314,10 +1216,11 @@ function renderInlineAdmin() {
     const logoutBtn = document.createElement('button');
     logoutBtn.textContent = '🚪 로그아웃';
     logoutBtn.style.cssText = 'padding:8px 16px;background:#374151;color:#fff;border:none;border-radius:8px;font-size:13px;cursor:pointer;';
-    logoutBtn.addEventListener('click', () => { adminLoggedIn = false; renderOverlay(); });
+    logoutBtn.addEventListener('click', () => { adminLoggedIn = false; window.__adminToken = null; window.__adminTokenExp = 0; adminData.state.remote = []; renderOverlay(); });
     actionRow.appendChild(csvBtn);
     actionRow.appendChild(logoutBtn);
     container.appendChild(actionRow);
+    adminData.mount(container, () => renderDashboard(container));
 
     if (currentTab === 0) renderTabLiveBattle(container);
     else if (currentTab === 1) renderTabOverview(container, sessions, { totalSessions, uniqueNicks, avgScore, topMode, mobileCnt, desktopCnt });

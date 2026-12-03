@@ -37,12 +37,13 @@
   <script src="firebase_sync.js"></script>
   <script src="assessment.js"></script>
   <script src="a11y.js"></script>
-  <script src="app.js"></script>
+  <script src="data_reliability.js?v=20261203"></script>
+  <script src="app.js?v=20261203"></script>
   <!-- PWA Service Worker registration -->
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('sw.js').catch(function (e) {
+        navigator.serviceWorker.register('sw.js', {updateViaCache:'none'}).catch(function (e) {
           console.warn('SW registration failed:', e);
         });
       });
